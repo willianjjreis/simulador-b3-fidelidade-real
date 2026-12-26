@@ -83,6 +83,20 @@ def _metade_salario_ano(ano: int, salarios_editados: dict[int, float]) -> float:
     return round(salario * 0.5, 2)
 
 
+def _formatar_brl(valor: object) -> str:
+    try:
+        dec = valor if isinstance(valor, Decimal) else Decimal(str(valor))
+        if not dec.is_finite():
+            dec = Decimal("0.00")
+    except (InvalidOperation, ValueError, TypeError):
+        dec = Decimal("0.00")
+    quantizado = dec.quantize(Decimal("0.01"))
+    sinal = "-" if quantizado < 0 else ""
+    absoluto = f"{abs(quantizado):,.2f}"
+    formatado = absoluto.replace(",", "X").replace(".", ",").replace("X", ".")
+    return f"{sinal}R$ {formatado}"
+
+
 def _formatar_qtd_acoes(valor: object) -> str:
     try:
         dec = valor if isinstance(valor, Decimal) else Decimal(str(valor))
@@ -166,6 +180,8 @@ def _inicializar_estado(inicio: date, fim: date) -> None:
         st.session_state["seq_evento_extra"] = seq
     if "tickers_extras" not in st.session_state:
         st.session_state["tickers_extras"] = []
+    if "ativo_selecionado" not in st.session_state:
+        st.session_state["ativo_selecionado"] = "BBAS3"
 
 
 def _adicionar_evento_extra(tipo: str, dt: date, valor: float = 0.0) -> None:
@@ -206,6 +222,39 @@ def _regenerar_13_salario(inicio: date, fim: date, preservar_outros: bool = True
     st.session_state["seq_evento_extra"] = novo_seq
 
 
+def _renderizar_destaque_ativo(ativo: str, total_pregoes: int) -> None:
+    st.markdown(
+        f"""
+        <div style="
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            flex-wrap: wrap;
+            gap: 12px;
+            background: linear-gradient(90deg, #0f172a 0%, #1e293b 100%);
+            color: #f8fafc;
+            padding: 12px 18px;
+            border-radius: 10px;
+            border-left: 6px solid #10b981;
+            margin: 6px 0 14px 0;
+        ">
+            <div>
+                <div style="font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: #94a3b8;">
+                    Ativo em simulação
+                </div>
+                <div style="font-size: 24px; font-weight: 800; color: #34d399; line-height: 1.15;">
+                    {ativo}
+                </div>
+            </div>
+            <div style="font-size: 13px; color: #cbd5e1;">
+                Base local: <strong>{total_pregoes:,}</strong> pregões carregados
+            </div>
+        </div>
+        """.replace(",", "."),
+        unsafe_allow_html=True,
+    )
+
+
 def main() -> None:
     st.set_page_config(page_title="Simulador B3 — Fidelidade Real", layout="wide")
     st.title("Simulador de Investimentos B3 (Fidelidade Real)")
@@ -218,26 +267,38 @@ def main() -> None:
             tickers_banco
             + CATALOGO_PADRAO_B3
             + st.session_state["tickers_extras"]
+            + [st.session_state["ativo_selecionado"]]
         )
     )
+
+    if st.session_state["ativo_selecionado"] not in opcoes_ativos:
+        st.session_state["ativo_selecionado"] = (
+            "BBAS3" if "BBAS3" in opcoes_ativos else opcoes_ativos[0]
+        )
 
     with st.sidebar:
         st.header("Parâmetros principais")
         ativo = st.selectbox(
             "ATIVO",
             options=opcoes_ativos,
-            index=opcoes_ativos.index("BBAS3") if "BBAS3" in opcoes_ativos else 0,
+            index=opcoes_ativos.index(st.session_state["ativo_selecionado"]),
         )
+        st.session_state["ativo_selecionado"] = ativo
 
-        novo_ticker = st.text_input(
-            "Adicionar ticker B3 (ex: PRIO3, SANB11)",
-            value="",
-            placeholder="Digite o código...",
-        ).strip().upper()
+        novo_ticker = (
+            st.text_input(
+                "Adicionar ticker B3 (ex: PRIO3, SANB11)",
+                value="",
+                placeholder="Digite o código...",
+            )
+            .strip()
+            .upper()
+        )
         if novo_ticker and st.button("➕ Incluir ticker", use_container_width=True):
             limpo = novo_ticker[:-3] if novo_ticker.endswith(".SA") else novo_ticker
-            if limpo not in opcoes_ativos:
+            if limpo not in opcoes_ativos and limpo not in st.session_state["tickers_extras"]:
                 st.session_state["tickers_extras"].append(limpo)
+            st.session_state["ativo_selecionado"] = limpo
             st.rerun()
 
         data_inicial = st.date_input(
@@ -390,6 +451,8 @@ def main() -> None:
         return
 
     precos_ativo = buscar_precos(DB_PATH, ativo)
+    _renderizar_destaque_ativo(ativo, len(precos_ativo) if precos_ativo else 0)
+
     if not precos_ativo:
         st.info(
             f"O ativo **{ativo}** ainda não tem pregões em `simulador.db`. "
@@ -544,19 +607,19 @@ def main() -> None:
 
     k1, k2, k3, k4 = st.columns(4)
     k1.metric("QUANTIDADE DE AÇÕES (TOTAL)", _formatar_qtd_acoes(resultado["qtd_acoes"]))
-    k2.metric("PROVENTOS ACUMULADOS (PERÍODO)", f"R$ {resultado['total_proventos_pagos']:,.2f}")
+    k2.metric("PROVENTOS ACUMULADOS (PERÍODO)", _formatar_brl(resultado["total_proventos_pagos"]))
     k3.metric(
         f"PROVENTOS {resultado['ano_proventos']} (MÉDIA MENSAL)",
-        f"R$ {resultado['proventos_ano_escolhido']:,.2f}",
-        f"Média: R$ {media_mensal:,.2f}/mês",
+        _formatar_brl(resultado["proventos_ano_escolhido"]),
+        f"Média: {_formatar_brl(media_mensal)}/mês",
     )
-    k4.metric("PATRIMÔNIO TOTAL", f"R$ {resultado['patrimonio_final']:,.2f}")
+    k4.metric("PATRIMÔNIO TOTAL", _formatar_brl(resultado["patrimonio_final"]))
 
     k5, k6, k7, k8 = st.columns(4)
-    k5.metric("DESEMBOLSO REAL", f"R$ {resultado['total_aportado']:,.2f}")
-    k6.metric("RETIRADAS (VENDA AÇÕES)", f"R$ {resultado['total_retirado']:,.2f}")
-    k7.metric("IRRF RETIDO", f"R$ {resultado['total_irrf_retido']:,.2f}")
-    k8.metric("VALOR EM AÇÕES", f"R$ {resultado['valor_acoes']:,.2f}")
+    k5.metric("DESEMBOLSO REAL", _formatar_brl(resultado["total_aportado"]))
+    k6.metric("RETIRADAS (VENDA AÇÕES)", _formatar_brl(resultado["total_retirado"]))
+    k7.metric("IRRF RETIDO", _formatar_brl(resultado["total_irrf_retido"]))
+    k8.metric("VALOR EM AÇÕES", _formatar_brl(resultado["valor_acoes"]))
 
     df_serie = pd.DataFrame(resultado["serie_mensal"])
     if not df_serie.empty:

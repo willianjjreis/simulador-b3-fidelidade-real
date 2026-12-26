@@ -602,8 +602,6 @@ def main() -> None:
     anos_disponiveis = _anos_precos_brutos(DB_PATH, ativo, data_inicial, data_final)
     anos_periodo = list(range(data_inicial.year, data_final.year + 1))
     anos_regra = sorted(set(anos_periodo) | set(anos_disponiveis or []))
-        | ({2027} if data_final.year >= 2027 else set())
-    )
 
     ano_escolhido = st.selectbox(
         "ANO DE REFERÊNCIA (PROVENTOS ANUAL E MÉDIA MENSAL)",

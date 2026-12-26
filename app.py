@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import sqlite3
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -9,7 +11,8 @@ import streamlit as st
 
 from banco import buscar_precos, listar_tickers
 from coletar_bbas3 import CATALOGO_PADRAO_B3, coletar_ativo, coletar_lote
-from simulador import d, gerar_datas_quinto_dia_util, simular_fluxo_customizado
+from motor_bruto import simular_fluxo_realidade_bruta
+from simulador import d, gerar_datas_quinto_dia_util
 
 RAIZ = Path(__file__).parent
 DB_PATH = RAIZ / "simulador.db"
@@ -67,6 +70,55 @@ SALARIOS_MINIMOS_OFICIAIS: dict[int, float] = {
     2026: 1621.00,
     2027: 1621.00,
 }
+
+
+def _ambiente_hospedado_cloud() -> bool:
+    return bool(
+        os.environ.get("STREAMLIT_SHARING_MODE")
+        or os.environ.get("STREAMLIT_SERVER_HEADLESS") == "true"
+        and Path("/mount/src").exists()
+    )
+
+
+def _auditar_banco_bruto(db_path: Path, ticker: str) -> dict[str, object]:
+    info: dict[str, object] = {
+        "total_precos_brutos": 0,
+        "precos_ticker": 0,
+        "min_data": None,
+        "max_data": None,
+        "qtd_jcp": 0,
+        "qtd_div": 0,
+    }
+    if not db_path.exists():
+        return info
+    with sqlite3.connect(db_path) as conn:
+        tabelas = {
+            r[0]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        if "precos_brutos" in tabelas:
+            info["total_precos_brutos"] = conn.execute(
+                "SELECT COUNT(*) FROM precos_brutos"
+            ).fetchone()[0]
+            row = conn.execute(
+                "SELECT COUNT(*), MIN(data), MAX(data) FROM precos_brutos WHERE ticker=?",
+                (ticker,),
+            ).fetchone()
+            info["precos_ticker"] = row[0] or 0
+            info["min_data"] = row[1]
+            info["max_data"] = row[2]
+        if "eventos_caixa" in tabelas:
+            for tipo, qtd in conn.execute(
+                "SELECT tipo, COUNT(*) FROM eventos_caixa WHERE ticker=? GROUP BY tipo",
+                (ticker,),
+            ).fetchall():
+                if (tipo or "").upper() == "JCP":
+                    info["qtd_jcp"] = qtd
+                elif (tipo or "").upper() == "DIV":
+                    info["qtd_div"] = qtd
+    return info
 
 
 def _salario_oficial_ano(ano: int) -> float:
@@ -222,7 +274,14 @@ def _regenerar_13_salario(inicio: date, fim: date, preservar_outros: bool = True
     st.session_state["seq_evento_extra"] = novo_seq
 
 
-def _renderizar_destaque_ativo(ativo: str, total_pregoes: int) -> None:
+def _renderizar_destaque_ativo(
+    ativo: str,
+    total_pregoes_ativo: int,
+    total_base_bruta: int,
+    min_data: str | None,
+    max_data: str | None,
+) -> None:
+    janela_txt = f"{min_data} a {max_data}" if min_data and max_data else "sem histórico"
     st.markdown(
         f"""
         <div style="
@@ -240,14 +299,15 @@ def _renderizar_destaque_ativo(ativo: str, total_pregoes: int) -> None:
         ">
             <div>
                 <div style="font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: #94a3b8;">
-                    Ativo em simulação
+                    Ativo em simulação (realidade bruta COTAHIST)
                 </div>
                 <div style="font-size: 24px; font-weight: 800; color: #34d399; line-height: 1.15;">
                     {ativo}
                 </div>
             </div>
-            <div style="font-size: 13px; color: #cbd5e1;">
-                Base local: <strong>{total_pregoes:,}</strong> pregões carregados
+            <div style="font-size: 13px; color: #cbd5e1; text-align: right;">
+                Ativo: <strong>{total_pregoes_ativo:,}</strong> pregões ({janela_txt})<br/>
+                Base bruta total: <strong>{total_base_bruta:,}</strong> registros
             </div>
         </div>
         """.replace(",", "."),
@@ -260,7 +320,7 @@ def main() -> None:
     st.title("Simulador de Investimentos B3 (Fidelidade Real)")
 
     tickers_banco = listar_tickers(DB_PATH)
-    _inicializar_estado(date(2000, 1, 3), date(2027, 12, 26))
+    _inicializar_estado(date(2000, 1, 3), date(2026, 12, 23))
 
     opcoes_ativos = list(
         dict.fromkeys(
@@ -275,6 +335,8 @@ def main() -> None:
         st.session_state["ativo_selecionado"] = (
             "BBAS3" if "BBAS3" in opcoes_ativos else opcoes_ativos[0]
         )
+
+    modo_cloud = _ambiente_hospedado_cloud()
 
     with st.sidebar:
         st.header("Parâmetros principais")
@@ -310,48 +372,54 @@ def main() -> None:
         )
         data_final = st.date_input(
             "DATA FINAL",
-            value=date(2027, 12, 26),
+            value=date(2026, 12, 23),
             min_value=date(1990, 1, 1),
             max_value=date(2100, 12, 31),
             key="data_final_sim",
         )
         aporte_inicial = st.number_input(
-            "APORTE INICIAL (R$)", min_value=0.0, value=151.0, step=50.0
+            "APORTE INICIAL (R$)", min_value=0.0, value=1000.0, step=50.0
         )
 
-        _inicializar_estado(data_inicial, data_final)
+        if modo_cloud:
+            st.caption(
+                "Modo online (somente leitura): atualize precos_brutos via COTAHIST "
+                "e simulador.db no repositório."
+            )
+        else:
+            if st.button("🔄 Coletar / Atualizar Ativo", use_container_width=True):
+                with st.spinner(f"Coletando {ativo} de {data_inicial} até {data_final}..."):
+                    try:
+                        resumo_coleta = coletar_ativo(
+                            ticker_b3=ativo,
+                            inicio=data_inicial.isoformat(),
+                            fim=data_final.isoformat(),
+                            pasta_destino=RAIZ / "data" / ativo,
+                            sobrescrever_eventos_caixa=True,
+                            importar_no_banco=True,
+                            db_path=DB_PATH,
+                        )
+                        st.success(
+                            f"Atualizado! {resumo_coleta['precos']} pregões importados."
+                        )
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Erro na coleta: {exc}")
 
-        if st.button("🔄 Coletar / Atualizar Ativo", use_container_width=True):
-            with st.spinner(f"Coletando {ativo} de {data_inicial} até {data_final}..."):
-                try:
-                    resumo_coleta = coletar_ativo(
-                        ticker_b3=ativo,
-                        inicio=data_inicial.isoformat(),
-                        fim=data_final.isoformat(),
-                        pasta_destino=RAIZ / "data" / ativo,
-                        sobrescrever_eventos_caixa=True,
-                        importar_no_banco=True,
-                        db_path=DB_PATH,
-                    )
-                    st.success(f"Atualizado! {resumo_coleta['precos']} pregões importados.")
-                    st.rerun()
-                except Exception as exc:
-                    st.error(f"Erro na coleta: {exc}")
-
-        if st.button("📦 Coletar Catálogo B3", use_container_width=True):
-            with st.spinner("Baixando catálogo padrão B3..."):
-                try:
-                    coletar_lote(
-                        tickers=CATALOGO_PADRAO_B3,
-                        inicio=data_inicial.isoformat(),
-                        fim=data_final.isoformat(),
-                        sobrescrever_eventos_caixa=False,
-                        db_path=DB_PATH,
-                    )
-                    st.success("Catálogo B3 atualizado no banco.")
-                    st.rerun()
-                except Exception as exc:
-                    st.error(f"Erro no lote: {exc}")
+            if st.button("📦 Coletar Catálogo B3", use_container_width=True):
+                with st.spinner("Baixando catálogo padrão B3..."):
+                    try:
+                        coletar_lote(
+                            tickers=CATALOGO_PADRAO_B3,
+                            inicio=data_inicial.isoformat(),
+                            fim=data_final.isoformat(),
+                            sobrescrever_eventos_caixa=False,
+                            db_path=DB_PATH,
+                        )
+                        st.success("Catálogo B3 atualizado no banco.")
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Erro no lote: {exc}")
 
         st.divider()
         st.subheader("Aportes Ocasionais (13º, Férias, Gratificação)")
@@ -363,6 +431,7 @@ def main() -> None:
         with c_limpa:
             if st.button("Limpar", use_container_width=True):
                 st.session_state["eventos_aportes_extras"] = []
+                st.session_state["seq_evento_extra"] = 0
                 st.rerun()
 
         if st.button("🎄 Gerar 13º (20/12 = 50% salário)", use_container_width=True):
@@ -450,13 +519,25 @@ def main() -> None:
         st.warning("DATA INICIAL deve ser menor ou igual à DATA FINAL.")
         return
 
+    info_banco = _auditar_banco_bruto(DB_PATH, ativo)
     precos_ativo = buscar_precos(DB_PATH, ativo)
-    _renderizar_destaque_ativo(ativo, len(precos_ativo) if precos_ativo else 0)
+    _renderizar_destaque_ativo(
+        ativo=ativo,
+        total_pregoes_ativo=int(info_banco["precos_ticker"] or len(precos_ativo)),
+        total_base_bruta=int(info_banco["total_precos_brutos"] or 0),
+        min_data=info_banco["min_data"],  # type: ignore[arg-type]
+        max_data=info_banco["max_data"],  # type: ignore[arg-type]
+    )
+
+    if int(info_banco["qtd_div"] or 0) > 0 and int(info_banco["qtd_jcp"] or 0) <= 1:
+        st.warning(
+            f"Auditoria fiscal ({ativo}): há {info_banco['qtd_div']} registros DIV e apenas "
+            f"{info_banco['qtd_jcp']} JCP em eventos_caixa. O IRRF retido pode estar subestimado."
+        )
 
     if not precos_ativo:
         st.info(
-            f"O ativo **{ativo}** ainda não tem pregões em `simulador.db`. "
-            "Clique em **🔄 Coletar / Atualizar Ativo** na barra lateral para baixar o histórico."
+            f"O ativo **{ativo}** ainda não tem pregões em `simulador.db`."
         )
         return
 
@@ -542,6 +623,7 @@ def main() -> None:
             st.session_state["pcts_editados"][ano_i] = pct_f
             regras_anuais[ano_i] = (d(sal_f), d(pct_f))
 
+    datas_5_util = gerar_datas_quinto_dia_util(data_inicial, data_final)
     with st.expander("APORTES MENSAIS CALCULADOS (5º DIA ÚTIL — AJUSTÁVEL MÊS A MÊS)", expanded=False):
         df_mensal_padrao = _gerar_grade_mensal_5_util(data_inicial, data_final, regras_anuais)
         df_mensal = st.data_editor(
@@ -583,21 +665,24 @@ def main() -> None:
             with st.expander(f"Eventos extras ativos na simulação ({len(resumo_ev)})", expanded=False):
                 st.dataframe(resumo_ev, use_container_width=True)
 
-    resultado = simular_fluxo_customizado(
-        db_path=DB_PATH,
-        ticker=ativo,
-        inicio=data_inicial,
-        fim=data_final,
-        aporte_inicial=d(aporte_inicial),
-        aportes_mensais_5_util=aportes_5_util,
-        aportes_ocasionais=lista_ocasionais,
-        retiradas=lista_retiradas,
-        ano_proventos=int(ano_escolhido),
-        reinvestir_proventos=reinvestir,
-        modo_compra="inteiro",
-        aplicar_regras_fiscais=aplicar_ir,
-        usar_aportes_db_quando_vazio=False,
-    )
+    try:
+        resultado = simular_fluxo_realidade_bruta(
+            db_path=DB_PATH,
+            ticker=ativo,
+            inicio=data_inicial,
+            fim=data_final,
+            aporte_inicial=d(aporte_inicial),
+            aportes_mensais_5_util=aportes_5_util,
+            aportes_ocasionais=lista_ocasionais,
+            retiradas=lista_retiradas,
+            ano_proventos=int(ano_escolhido),
+            reinvestir_proventos=reinvestir,
+            aplicar_regras_fiscais=aplicar_ir,
+            datas_5_util=datas_5_util,
+        )
+    except ValueError as exc:
+        st.error(str(exc))
+        return
 
     media_mensal = resultado.get("media_mensal_ano")
     if media_mensal is None:

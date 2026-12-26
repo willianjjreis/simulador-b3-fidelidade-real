@@ -600,12 +600,8 @@ def main() -> None:
         return
 
     anos_disponiveis = _anos_precos_brutos(DB_PATH, ativo, data_inicial, data_final)
-    anos_regra = sorted(
-        set(
-            anos_disponiveis
-            if anos_disponiveis
-            else list(range(data_inicial.year, data_final.year + 1))
-        )
+    anos_periodo = list(range(data_inicial.year, data_final.year + 1))
+    anos_regra = sorted(set(anos_periodo) | set(anos_disponiveis or []))
         | ({2027} if data_final.year >= 2027 else set())
     )
 

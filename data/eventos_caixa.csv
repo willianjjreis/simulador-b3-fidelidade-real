@@ -1,3 +1,2 @@
-data_com,data_pagamento,tipo,valor_por_acao,aliquota_retencao
-2025-01-10,2025-01-20,DIV,0.50,0.0
-2025-03-05,2025-03-15,JCP,0.40,0.15
+ticker,data_com,data_pgto,tipo,valor_bruto,aliquota_irrf,observacao
+BBAS3,2024-05-21,2024-05-31,JCP,0.38,0.15,JCP 2T24

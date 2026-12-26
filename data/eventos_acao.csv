@@ -1,2 +1,2 @@
-data_ex,tipo,fator_qtd
-2025-02-10,SPLIT,2.0
+ticker,data_ex,tipo,fator,observacao
+BBAS3,2013-04-29,BONIFICACAO,1.20,Bonificacao 20%

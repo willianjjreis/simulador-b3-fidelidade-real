@@ -1,5 +1,7 @@
-﻿.venv/
+﻿*.bak
+cmig4_caixa_raw.csv
+cmig4_acao_pendente.csv
+cmig4_caixa.csv
+data/cotahist/
 __pycache__/
-*.pyc
-.pytest_cache/
-.streamlit/secrets.toml
+.venv/

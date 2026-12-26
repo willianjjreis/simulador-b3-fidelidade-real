@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
+from bisect import bisect_right
 from datetime import date
 from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
 from pathlib import Path
@@ -63,7 +64,7 @@ def _carregar_eventos_acao(
 ) -> tuple[list[dict[str, Any]], int]:
     cols = _colunas_tabela(conn, "eventos_acao")
     col_data = next(
-        (c for c in ("data_com", "data_ex", "data", "data_evento") if c in cols),
+        (c for c in ("data_ex", "data_com", "data", "data_evento") if c in cols),
         None,
     )
     if not col_data:
@@ -97,7 +98,7 @@ def _carregar_eventos_acao(
             {
                 "id": r[0],
                 "ticker": r[1],
-                "data_com": date.fromisoformat(data_raw),
+                "data_ex": date.fromisoformat(data_raw),
                 "tipo": str(r[3] or "").strip().upper(),
                 "fator": _d(r[4]),
                 "descricao": str(r[5] or ""),
@@ -169,6 +170,33 @@ def _carregar_eventos_caixa(
             }
         )
     return eventos, len(eventos)
+
+
+def _registrar_snapshot_qtd(
+    datas_snap: list[date],
+    qtds_snap: list[Decimal],
+    dt: date,
+    qtd_acoes: Decimal,
+) -> None:
+    if datas_snap and datas_snap[-1] == dt:
+        qtds_snap[-1] = qtd_acoes
+    else:
+        datas_snap.append(dt)
+        qtds_snap.append(qtd_acoes)
+
+
+def _qtd_na_data_com(
+    datas_snap: list[date],
+    qtds_snap: list[Decimal],
+    dt_com: date,
+    qtd_atual: Decimal,
+) -> Decimal:
+    if not datas_snap:
+        return qtd_atual
+    idx = bisect_right(datas_snap, dt_com) - 1
+    if idx < 0:
+        return Decimal("0")
+    return qtds_snap[idx]
 
 
 def _comprar_inteiro(
@@ -252,14 +280,15 @@ def simular_realidade_bruta(
 
     acoes_por_data: dict[date, list[dict[str, Any]]] = {}
     for ev in eventos_acao:
-        if inicio <= ev["data_com"] <= fim:
-            acoes_por_data.setdefault(ev["data_com"], []).append(ev)
+        dt_ex = ev["data_ex"]
+        if inicio <= dt_ex <= fim:
+            acoes_por_data.setdefault(dt_ex, []).append(ev)
 
     caixa_por_data: dict[date, list[dict[str, Any]]] = {}
     for ev in eventos_caixa:
-        dt_ref = ev["data_pgto"] or ev["data_com"]
-        if inicio <= dt_ref <= fim:
-            caixa_por_data.setdefault(dt_ref, []).append(ev)
+        dt_pgto = ev["data_pgto"] or ev["data_com"]
+        if inicio <= dt_pgto <= fim:
+            caixa_por_data.setdefault(dt_pgto, []).append(ev)
 
     qtd_acoes = Decimal("0")
     caixa = _q2(_d(aporte_inicial))
@@ -268,6 +297,10 @@ def simular_realidade_bruta(
     proventos_brutos_total = Decimal("0.00")
     irrf_total = Decimal("0.00")
     proventos_liquidos_total = Decimal("0.00")
+    sobras_fracao_estimadas = Decimal("0.00")
+
+    datas_snap: list[date] = []
+    qtds_snap: list[Decimal] = []
 
     ano_ref = ano_proventos if ano_proventos is not None else fim.year
     proventos_ano_escolhido = Decimal("0.00")
@@ -285,20 +318,50 @@ def simular_realidade_bruta(
         preco = preco_por_data[dt]
         ultimo_preco = preco
 
+        # 1. Eventos societários (data_ex) antes de compras do dia
+        for ev in acoes_por_data.get(dt, []):
+            fator = ev["fator"]
+            if fator > 0 and qtd_acoes > 0:
+                antes = qtd_acoes
+                exato = qtd_acoes * fator
+                if ev["tipo"] == "BONIFICACAO":
+                    nova_qtd = exato.to_integral_value(rounding=ROUND_DOWN)
+                    sobra_frac = exato - nova_qtd
+                    if sobra_frac > 0:
+                        sobras_fracao_estimadas += sobra_frac
+                else:
+                    nova_qtd = exato.to_integral_value(rounding=ROUND_HALF_UP)
+                qtd_acoes = nova_qtd
+                _registrar_snapshot_qtd(datas_snap, qtds_snap, dt, qtd_acoes)
+                rotulo = _formatar_rotulo_evento(ev["tipo"], ev["descricao"])
+                ledger.append(
+                    f"{dt.isoformat()} | {ev['tipo']} (x{fator}) | {antes} -> {qtd_acoes} | {rotulo}"
+                )
+
+        # 2. Aporte inicial no primeiro pregão
         if idx == 0 and desembolso_total > 0:
             qtd_acoes, caixa, _ = _comprar_inteiro(
                 qtd_acoes, caixa, preco, "APORTE_INICIAL", dt, ledger
             )
+            _registrar_snapshot_qtd(datas_snap, qtds_snap, dt, qtd_acoes)
 
+        # 3. Aportes programados (dinheiro novo -> entra em caixa e em desembolso_total)
         datas_aporte_aplicar = [d_ap for d_ap in sorted(aportes_pendentes) if d_ap <= dt]
         for d_ap in datas_aporte_aplicar:
             valor_ap = aportes_pendentes.pop(d_ap)
             caixa = _q2(caixa + valor_ap)
             desembolso_total = _q2(desembolso_total + valor_ap)
             qtd_acoes, caixa, _ = _comprar_inteiro(
-                qtd_acoes, caixa, preco, f"APORTE_{d_ap.isoformat()}", dt, ledger
+                qtd_acoes,
+                caixa,
+                preco,
+                f"APORTE_{d_ap.isoformat()}",
+                dt,
+                ledger,
             )
+            _registrar_snapshot_qtd(datas_snap, qtds_snap, dt, qtd_acoes)
 
+        # 4. Resgates / retiradas (sem dupla subtração de caixa)
         datas_ret_aplicar = [d_rt for d_rt in sorted(retiradas_pendentes) if d_rt <= dt]
         for d_rt in datas_ret_aplicar:
             valor_rt = retiradas_pendentes.pop(d_rt)
@@ -306,27 +369,14 @@ def simular_realidade_bruta(
                 qtd_acoes, caixa, preco, valor_rt, dt, ledger
             )
             retirado_total = _q2(retirado_total + receita)
-            if caixa >= receita:
-                caixa = _q2(caixa - receita)
+            _registrar_snapshot_qtd(datas_snap, qtds_snap, dt, qtd_acoes)
 
-        for ev in acoes_por_data.get(dt, []):
-            fator = ev["fator"]
-            if fator > 0 and qtd_acoes > 0:
-                antes = qtd_acoes
-                if ev["tipo"] == "BONIFICACAO":
-                    nova_qtd = (qtd_acoes * fator).to_integral_value(rounding=ROUND_DOWN)
-                else:
-                    nova_qtd = (qtd_acoes * fator).to_integral_value(rounding=ROUND_HALF_UP)
-                qtd_acoes = nova_qtd
-                rotulo = _formatar_rotulo_evento(ev["tipo"], ev["descricao"])
-                ledger.append(
-                    f"{dt.isoformat()} | {ev['tipo']} (x{fator}) | {antes} -> {qtd_acoes} | {rotulo}"
-                )
-
+        # 5. Proventos pagos na data_pgto, calculados pela posição congelada em data_com
         for ev in caixa_por_data.get(dt, []):
-            if qtd_acoes <= 0 or ev["valor_por_acao"] <= 0:
+            qtd_elegivel = _qtd_na_data_com(datas_snap, qtds_snap, ev["data_com"], qtd_acoes)
+            if qtd_elegivel <= 0 or ev["valor_por_acao"] <= 0:
                 continue
-            bruto = _q2(qtd_acoes * ev["valor_por_acao"])
+            bruto = _q2(qtd_elegivel * ev["valor_por_acao"])
             if aplicar_regras_fiscais:
                 aliq = ev["aliquota_irrf"]
                 if aliq <= 0 and ev["tipo"] == "JCP":
@@ -349,7 +399,8 @@ def simular_realidade_bruta(
 
             rotulo = _formatar_rotulo_evento(ev["tipo"], ev["descricao"])
             ledger.append(
-                f"{dt.isoformat()} | PROVENTO {ev['tipo']} ({rotulo}) (ref {dt.isoformat()}) "
+                f"{dt.isoformat()} | PROVENTO {ev['tipo']} ({rotulo}) "
+                f"| com {ev['data_com'].isoformat()} / base {qtd_elegivel} "
                 f"| bruto R$ {bruto} | IRRF R$ {irrf} | liq R$ {liq}"
             )
 
@@ -357,6 +408,9 @@ def simular_realidade_bruta(
                 qtd_acoes, caixa, _ = _comprar_inteiro(
                     qtd_acoes, caixa, preco, "REINVESTIMENTO", dt, ledger
                 )
+                _registrar_snapshot_qtd(datas_snap, qtds_snap, dt, qtd_acoes)
+
+        _registrar_snapshot_qtd(datas_snap, qtds_snap, dt, qtd_acoes)
 
         comp = (dt.year, dt.month)
         valor_acoes_atual = _q2(qtd_acoes * preco)
@@ -403,7 +457,7 @@ def simular_realidade_bruta(
         "media_mensal_ano": media_mensal_ano,
         "distribuicao_mensal_ano": distribuicao_mensal_ano,
         "serie_mensal": serie_mensal,
-        "sobras_fracao_estimadas": Decimal("0.00"),
+        "sobras_fracao_estimadas": sobras_fracao_estimadas,
         "total_eventos_caixa_base": total_ev_caixa,
         "total_eventos_acao_base": total_ev_acao,
         "ledger": ledger,

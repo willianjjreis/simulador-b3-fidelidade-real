@@ -72,12 +72,39 @@ SALARIOS_MINIMOS_OFICIAIS: dict[int, float] = {
 }
 
 
+def _normalizar_ticker(raw: str) -> str:
+    limpo = (raw or "").strip().upper()
+    if limpo.endswith(".SA"):
+        limpo = limpo[:-3]
+    return limpo
+
+
 def _ambiente_hospedado_cloud() -> bool:
     return bool(
         os.environ.get("STREAMLIT_SHARING_MODE")
-        or os.environ.get("STREAMLIT_SERVER_HEADLESS") == "true"
-        and Path("/mount/src").exists()
+        or (
+            os.environ.get("STREAMLIT_SERVER_HEADLESS") == "true"
+            and Path("/mount/src").exists()
+        )
     )
+
+
+def _listar_tickers_brutos(db_path: Path) -> list[str]:
+    if not db_path.exists():
+        return []
+    with sqlite3.connect(db_path) as conn:
+        tabelas = {
+            r[0]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        if "precos_brutos" not in tabelas:
+            return []
+        rows = conn.execute(
+            "SELECT DISTINCT ticker FROM precos_brutos WHERE ticker IS NOT NULL ORDER BY ticker"
+        ).fetchall()
+        return [str(r[0]).strip().upper() for r in rows if r[0]]
 
 
 def _auditar_banco_bruto(db_path: Path, ticker: str) -> dict[str, object]:
@@ -119,6 +146,30 @@ def _auditar_banco_bruto(db_path: Path, ticker: str) -> dict[str, object]:
                 elif (tipo or "").upper() == "DIV":
                     info["qtd_div"] = qtd
     return info
+
+
+def _anos_precos_brutos(db_path: Path, ticker: str, inicio: date, fim: date) -> list[int]:
+    if not db_path.exists():
+        return []
+    with sqlite3.connect(db_path) as conn:
+        tabelas = {
+            r[0]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        if "precos_brutos" not in tabelas:
+            return []
+        rows = conn.execute(
+            """
+            SELECT DISTINCT substr(data, 1, 4)
+            FROM precos_brutos
+            WHERE ticker = ? AND data >= ? AND data <= ?
+            ORDER BY 1
+            """,
+            (ticker, inicio.isoformat(), fim.isoformat()),
+        ).fetchall()
+        return [int(r[0]) for r in rows if r[0] and str(r[0]).isdigit()]
 
 
 def _salario_oficial_ano(ano: int) -> float:
@@ -319,22 +370,24 @@ def main() -> None:
     st.set_page_config(page_title="Simulador B3 — Fidelidade Real", layout="wide")
     st.title("Simulador de Investimentos B3 (Fidelidade Real)")
 
+    tickers_brutos = _listar_tickers_brutos(DB_PATH)
     tickers_banco = listar_tickers(DB_PATH)
     _inicializar_estado(date(2000, 1, 3), date(2026, 12, 23))
 
     opcoes_ativos = list(
         dict.fromkeys(
-            tickers_banco
+            tickers_brutos
+            + tickers_banco
             + CATALOGO_PADRAO_B3
             + st.session_state["tickers_extras"]
             + [st.session_state["ativo_selecionado"]]
         )
     )
 
-    if st.session_state["ativo_selecionado"] not in opcoes_ativos:
-        st.session_state["ativo_selecionado"] = (
-            "BBAS3" if "BBAS3" in opcoes_ativos else opcoes_ativos[0]
-        )
+    ativo_atual = _normalizar_ticker(st.session_state["ativo_selecionado"])
+    if ativo_atual not in opcoes_ativos:
+        ativo_atual = "BBAS3" if "BBAS3" in opcoes_ativos else opcoes_ativos[0]
+    st.session_state["ativo_selecionado"] = ativo_atual
 
     modo_cloud = _ambiente_hospedado_cloud()
 
@@ -343,24 +396,23 @@ def main() -> None:
         ativo = st.selectbox(
             "ATIVO",
             options=opcoes_ativos,
-            index=opcoes_ativos.index(st.session_state["ativo_selecionado"]),
+            index=opcoes_ativos.index(ativo_atual),
         )
+        ativo = _normalizar_ticker(ativo)
         st.session_state["ativo_selecionado"] = ativo
 
-        novo_ticker = (
+        novo_ticker = _normalizar_ticker(
             st.text_input(
                 "Adicionar ticker B3 (ex: PRIO3, SANB11)",
                 value="",
                 placeholder="Digite o código...",
+                key="input_novo_ticker",
             )
-            .strip()
-            .upper()
         )
         if novo_ticker and st.button("➕ Incluir ticker", use_container_width=True):
-            limpo = novo_ticker[:-3] if novo_ticker.endswith(".SA") else novo_ticker
-            if limpo not in opcoes_ativos and limpo not in st.session_state["tickers_extras"]:
-                st.session_state["tickers_extras"].append(limpo)
-            st.session_state["ativo_selecionado"] = limpo
+            if novo_ticker not in opcoes_ativos and novo_ticker not in st.session_state["tickers_extras"]:
+                st.session_state["tickers_extras"].append(novo_ticker)
+            st.session_state["ativo_selecionado"] = novo_ticker
             st.rerun()
 
         data_inicial = st.date_input(
@@ -383,8 +435,8 @@ def main() -> None:
 
         if modo_cloud:
             st.caption(
-                "Modo online (somente leitura): atualize precos_brutos via COTAHIST "
-                "e simulador.db no repositório."
+                "Modo online (somente leitura): a simulação usa diretamente os "
+                "preços brutos COTAHIST já presentes em simulador.db."
             )
         else:
             if st.button("🔄 Coletar / Atualizar Ativo", use_container_width=True):
@@ -404,7 +456,10 @@ def main() -> None:
                         )
                         st.rerun()
                     except Exception as exc:
-                        st.error(f"Erro na coleta: {exc}")
+                        st.error(
+                            f"Falha ao atualizar {ativo} ({exc}). "
+                            "A simulação continua com os dados já gravados em simulador.db."
+                        )
 
             if st.button("📦 Coletar Catálogo B3", use_container_width=True):
                 with st.spinner("Baixando catálogo padrão B3..."):
@@ -520,10 +575,12 @@ def main() -> None:
         return
 
     info_banco = _auditar_banco_bruto(DB_PATH, ativo)
-    precos_ativo = buscar_precos(DB_PATH, ativo)
+    total_pregoes_brutos_ativo = int(info_banco["precos_ticker"] or 0)
+    precos_legado = buscar_precos(DB_PATH, ativo) if total_pregoes_brutos_ativo == 0 else []
+
     _renderizar_destaque_ativo(
         ativo=ativo,
-        total_pregoes_ativo=int(info_banco["precos_ticker"] or len(precos_ativo)),
+        total_pregoes_ativo=total_pregoes_brutos_ativo or len(precos_legado),
         total_base_bruta=int(info_banco["total_precos_brutos"] or 0),
         min_data=info_banco["min_data"],  # type: ignore[arg-type]
         max_data=info_banco["max_data"],  # type: ignore[arg-type]
@@ -531,19 +588,18 @@ def main() -> None:
 
     if int(info_banco["qtd_div"] or 0) > 0 and int(info_banco["qtd_jcp"] or 0) <= 1:
         st.warning(
-            f"Auditoria fiscal ({ativo}): há {info_banco['qtd_div']} registros DIV e apenas "
+            f"Auditoria fiscal ({ativo}): há {info_banco['qtd_div']} registos DIV e apenas "
             f"{info_banco['qtd_jcp']} JCP em eventos_caixa. O IRRF retido pode estar subestimado."
         )
 
-    if not precos_ativo:
+    if total_pregoes_brutos_ativo == 0 and not precos_legado:
         st.info(
-            f"O ativo **{ativo}** ainda não tem pregões em `simulador.db`."
+            f"O ativo **{ativo}** ainda não tem pregões em `precos_brutos` de `simulador.db`. "
+            f"Ativos disponíveis na base: {', '.join(tickers_brutos) or 'nenhum'}."
         )
         return
 
-    anos_disponiveis = sorted(
-        {dt.year for dt in precos_ativo if data_inicial <= dt <= data_final}
-    )
+    anos_disponiveis = _anos_precos_brutos(DB_PATH, ativo, data_inicial, data_final)
     anos_regra = sorted(
         set(
             anos_disponiveis
